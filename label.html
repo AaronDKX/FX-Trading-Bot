@@ -1,0 +1,416 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>NoWick: pick your trades</title>
+<style>
+  :root {
+    --bg: #fbfbfa; --panel: #ffffff; --ink: #1d1d1b; --muted: #6b6b66; --line: #e4e3df;
+    --up: #2f8f5b; --down: #c8463d; --sel: #e0a400; --off: rgba(120, 120, 110, 0.10);
+    --stop: #c8463d; --entry: #2b62c9; --skip: #8a8a84;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #161614; --panel: #1f1f1d; --ink: #ecebe6; --muted: #9b9a94; --line: #34332f;
+      --up: #4fb47d; --down: #e0675e; --sel: #f0c040; --off: rgba(200, 200, 190, 0.07);
+      --stop: #e0675e; --entry: #6c98ec; --skip: #8f8e88;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink);
+         font: 14px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+  header { padding: 12px 16px 6px; display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: center; }
+  h1 { font-size: 16px; margin: 0; font-weight: 600; }
+  button, textarea { font: inherit; color: var(--ink); background: var(--panel); border: 1px solid var(--line);
+                     border-radius: 8px; padding: 6px 11px; }
+  button { cursor: pointer; } button:disabled { opacity: .4; cursor: default; }
+  button.primary { background: var(--ink); color: var(--bg); border-color: var(--ink); }
+  button.take { background: var(--entry); color: #fff; border-color: var(--entry); }
+  .sub { color: var(--muted); font-size: 13px; padding: 0 16px 6px; }
+  main { display: grid; grid-template-columns: minmax(0, 1fr) 300px; gap: 12px; padding: 0 16px 16px; }
+  @media (max-width: 860px) { main { grid-template-columns: minmax(0, 1fr); } }
+  .chartbox { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 8px; min-width: 0; }
+  canvas { width: 100%; height: 470px; display: block; touch-action: manipulation; }
+  @media (max-width: 860px) { canvas { height: 380px; } }
+  .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; padding-top: 8px; }
+  aside { display: flex; flex-direction: column; gap: 12px; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 14px; font-size: 13px; }
+  .card h2 { font-size: 14px; margin: 0 0 8px; }
+  .card p { margin: 0 0 8px; }
+  textarea { width: 100%; min-height: 54px; resize: vertical; font-size: 13px; }
+  .muted { color: var(--muted); }
+  .status { font-size: 12px; color: var(--muted); }
+  ol { padding-left: 18px; margin: 0; } li { margin-bottom: 5px; }
+  .list { max-height: 220px; overflow: auto; font-size: 12px; }
+  .list div { padding: 3px 0; border-bottom: 1px solid var(--line); }
+</style>
+</head>
+<body>
+<header>
+  <h1>Pick your trades</h1>
+  <button id="prevCase">← Case</button>
+  <span id="caseLabel" class="muted"></span>
+  <button id="nextCase">Case →</button>
+  <span class="status" id="saveStatus">Connecting…</span>
+</header>
+<div class="sub" id="sub"></div>
+<main>
+  <div>
+    <div class="chartbox">
+      <canvas id="chart"></canvas>
+      <div class="row">
+        <button id="back">◀ 1 candle</button>
+        <button id="fwd">1 candle ▶</button>
+        <button id="jump" class="primary">Next retrace ▶▶</button>
+        <button id="here">Trade here</button>
+      </div>
+    </div>
+  </div>
+  <aside>
+    <div class="card" id="decide"></div>
+    <div class="card">
+      <h2>How this works</h2>
+      <ol>
+        <li>The chart replays one M15 day (New York time). You only see candles up to now. Grey background = outside your trading sessions.</li>
+        <li>Every no-wick candle is marked as it forms: ▲ bullish (opens at its low), ▼ bearish (opens at its high).</li>
+        <li>Dotted lines are no-wick opens waiting for price to come back (up to 9 candles). <b>Next retrace ▶▶</b> jumps to the candle where price returns to within 2 pips of one.</li>
+        <li>The candle is drawn <b>only up to the touch</b>; the rest shows after you decide. Choose <b>Take</b> and tap the chart where your stop goes (a 1:1 take profit appears), or <b>Skip</b>. Keep stepping forward to see whether the TP or the stop gets hit.</li>
+        <li>If you'd trade a candle that isn't marked, use <b>Trade here</b>.</li>
+        <li>A short note on why helps a lot (trend, support, too late, imbalance…).</li>
+      </ol>
+    </div>
+    <div class="card">
+      <h2>Your picks in this case</h2>
+      <div class="list" id="picks"><span class="muted">None yet.</span></div>
+    </div>
+  </aside>
+</main>
+<script>
+const SCALE = 100000;
+let cases = [], ci = 0, cur = 0, labels = {}, mode = null, pendingStop = null, db = null, geom = null;
+const $ = id => document.getElementById(id);
+const css = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+const px = v => (v / SCALE).toFixed(5);
+const esc = s => String(s).replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
+const key = (c, bar) => `${c.id}-${bar}`;
+
+// ---------- storage: db if available, else this browser only ----------
+async function initStore() {
+  const timer = setTimeout(() => { if (!db) $('saveStatus').textContent = 'Saving in this browser only (database not reachable).'; }, 10000);
+  try {
+    if (window.claude && window.claude.use) db = await window.claude.use('db');
+  } catch (e) { db = null; }
+  clearTimeout(timer);
+  if (db) {
+    try {
+      const snap = await db.collection('labels').get();
+      const docs = snap.docs || snap;
+      (docs || []).forEach(d => { const v = d.data ? d.data() : d; if (v && v.case !== undefined) labels[`${v.case}-${v.bar}`] = v; });
+      $('saveStatus').textContent = 'Saving to the shared database (Claude can read it).';
+    } catch (e) {
+      $('saveStatus').textContent = 'Database read failed; saving in this browser only.';
+      db = null;
+    }
+  } else {
+    $('saveStatus').textContent = 'Saving in this browser only (database not available here).';
+  }
+  try { Object.assign(labels, JSON.parse(localStorage.getItem('nowick-labels') || '{}')); } catch (e) {}
+  Object.values(labels).forEach(l => { if (l.retraceBar === undefined) l.retraceBar = l.bar; });  // records from the first version
+  render();
+}
+
+async function save(rec) {
+  const k = `${rec.case}-${rec.bar}`;
+  labels[k] = rec;
+  try { localStorage.setItem('nowick-labels', JSON.stringify(labels)); } catch (e) {}
+  if (db) {
+    try { await db.doc(`labels/${k}`).set(rec); $('saveStatus').textContent = 'Saved.'; }
+    catch (e) { $('saveStatus').textContent = 'Could not save to the database: ' + (e.code || e.message || e); }
+  }
+  render();
+}
+
+async function remove(k) {
+  delete labels[k];
+  try { localStorage.setItem('nowick-labels', JSON.stringify(labels)); } catch (e) {}
+  if (db) { try { await db.doc(`labels/${k}`).delete(); } catch (e) {} }
+  render();
+}
+
+// ---------- navigation ----------
+function C() { return cases[ci]; }
+// <pure>
+// (tested by test_label.js)
+// setups on this candle still waiting for a decision, in the order price reaches them
+function pendingAt(c, bar, done) {
+  return c.setups.filter(x => x[0] === bar && !done[`${c.id}-${x[1]}`])
+    .sort((a, b) => Math.abs(a[3] - c.c[bar][0]) - Math.abs(b[3] - c.c[bar][0]));
+}
+// the current candle is only drawn up to the touch until you decide: no peeking at its high, low or close
+function viewCandle(c, i, now, done) {
+  const p = i === now ? pendingAt(c, i, done)[0] : null;
+  if (!p) return c.c[i];
+  const o = c.c[i][0], touch = p[3];
+  return [o, Math.max(o, touch), Math.min(o, touch), touch];
+}
+// last candle whose full range may be used (trade results must not give the current candle away)
+function seenUpto(c, now, done) { return pendingAt(c, now, done).length ? now - 1 : now; }
+// result of a taken trade using candles up to `upto`: stop first if a candle touches both.
+// fill 'close' = entered when the candle had finished, so that candle cannot stop it out
+function outcome(c, lb, upto) {
+  const r = Math.abs(lb.entry - lb.stop), tp = lb.direction === 'long' ? lb.entry + r : lb.entry - r;
+  for (let i = lb.retraceBar + (lb.fill === 'close' ? 1 : 0); i <= upto && i < c.c.length; i++) {
+    const [, h, l] = c.c[i];
+    const hitStop = lb.direction === 'long' ? l <= lb.stop : h >= lb.stop;
+    const hitTp = i > lb.retraceBar && (lb.direction === 'long' ? h >= tp : l <= tp);
+    if (hitStop) return { result: 'stop', bar: i, tp };
+    if (hitTp) return { result: 'tp', bar: i, tp };
+  }
+  return { result: 'open', bar: null, tp };
+}
+// </pure>
+// highest candle per case you have seen in full: a decision at or before it is made with hindsight
+let seen = {};
+try { seen = JSON.parse(localStorage.getItem('nowick-seen') || '{}'); } catch (e) {}
+function markSeen() {
+  const id = C().id, upto = seenUpto(C(), cur, labels);
+  if (upto > (seen[id] ?? -1)) { seen[id] = upto; try { localStorage.setItem('nowick-seen', JSON.stringify(seen)); } catch (e) {} }
+}
+const hindsight = bar => (seen[C().id] ?? -1) >= bar;
+function setCase(i) {
+  ci = Math.max(0, Math.min(cases.length - 1, i));
+  cur = C().start; mode = null; pendingStop = null;
+  try { localStorage.setItem('nowick-case', ci); } catch (e) {}
+  render();
+}
+function step(d) { cur = Math.max(C().start, Math.min(C().c.length - 1, cur + d)); mode = null; pendingStop = null; render(); }
+function jump() {
+  const nx = C().setups.find(x => x[0] > cur);
+  cur = nx ? nx[0] : C().c.length - 1; mode = null; pendingStop = null; render();
+}
+
+// ---------- drawing ----------
+function render() {
+  if (!cases.length) return;
+  const c = C();
+  const same = cases.filter(x => (x.round || 1) === (c.round || 1));
+  $('caseLabel').textContent = `Round ${c.round || 1} · case ${same.indexOf(c) + 1} of ${same.length}`;
+  $('prevCase').disabled = ci === 0; $('nextCase').disabled = ci === cases.length - 1;
+  const done = Object.values(labels).filter(l => l.case === c.id).length;
+  $('sub').textContent = `${c.pair} M15 · ${c.times[c.start].slice(0, 10)} · now ${c.times[cur].slice(11)} NY · ${done} of ${c.setups.length} retrace decisions made in this case`;
+  draw(); panel(); picks(); markSeen();
+}
+
+function draw() {
+  const c = C(), cv = $('chart'), ctx = cv.getContext('2d');
+  const dpr = window.devicePixelRatio || 1, W = cv.clientWidth, H = cv.clientHeight;
+  cv.width = W * dpr; cv.height = H * dpr; ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, W, H);
+  const Cl = { ink: css('--ink'), muted: css('--muted'), line: css('--line'), up: css('--up'), down: css('--down'),
+               sel: css('--sel'), off: css('--off'), stop: css('--stop'), entry: css('--entry'), skip: css('--skip') };
+  const nb = c.c.length, last = cur;
+  const padL = 6, padR = 62, padT = 14, padB = 24;
+  let lo = Infinity, hi = -Infinity;
+  for (let i = 0; i <= last; i++) { const k = viewCandle(c, i, cur, labels); lo = Math.min(lo, k[2]); hi = Math.max(hi, k[1]); }
+  Object.values(labels).forEach(l => { if (l.case === c.id && l.stop) { lo = Math.min(lo, l.stop); hi = Math.max(hi, l.stop); } });
+  Object.values(labels).forEach(l => { if (l.case === c.id && l.stop) { const t = 2 * l.entry - l.stop; lo = Math.min(lo, t); hi = Math.max(hi, t); } });
+  if (pendingStop && mode) { const t = 2 * mode.entry - pendingStop; lo = Math.min(lo, pendingStop, t); hi = Math.max(hi, pendingStop, t); }
+  const sp = hi - lo || 1; lo -= sp * 0.12; hi += sp * 0.12;
+  const bw = (W - padL - padR) / nb;
+  const X = i => padL + (i + 0.5) * bw;
+  const Y = v => padT + (hi - v) / (hi - lo) * (H - padT - padB);
+  geom = { Y, lo, hi, padT, padB, H, X, bw, padL };
+
+  for (let i = 0; i <= last; i++) if (!c.session[i]) { ctx.fillStyle = Cl.off; ctx.fillRect(padL + i * bw, padT, bw + 0.5, H - padT - padB); }
+  // replay start marker
+  ctx.strokeStyle = Cl.line; ctx.setLineDash([3, 3]);
+  ctx.beginPath(); ctx.moveTo(X(c.start) - bw / 2, padT); ctx.lineTo(X(c.start) - bw / 2, H - padB); ctx.stroke(); ctx.setLineDash([]);
+  // grid
+  ctx.font = '11px -apple-system, sans-serif'; ctx.textBaseline = 'middle'; ctx.textAlign = 'left';
+  const st = niceStep((hi - lo) / 6);
+  for (let v = Math.ceil(lo / st) * st; v <= hi; v += st) {
+    ctx.strokeStyle = Cl.line; ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.moveTo(padL, Y(v)); ctx.lineTo(W - padR, Y(v)); ctx.stroke();
+    ctx.fillStyle = Cl.muted; ctx.fillText(px(v), W - padR + 6, Y(v));
+  }
+  ctx.textBaseline = 'top'; ctx.textAlign = 'center';
+  for (let i = 0; i <= last; i += 8) ctx.fillText(c.times[i].slice(11), X(i), H - padB + 6);
+  // current candle highlight
+  ctx.fillStyle = Cl.sel; ctx.globalAlpha = 0.15; ctx.fillRect(X(cur) - bw / 2, padT, bw, H - padT - padB); ctx.globalAlpha = 1;
+  // candles
+  const body = Math.max(1, bw * 0.62);
+  for (let i = 0; i <= last; i++) {
+    const [o, h, l, cl] = viewCandle(c, i, cur, labels), col = cl >= o ? Cl.up : Cl.down;
+    ctx.strokeStyle = col; ctx.fillStyle = col; ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.moveTo(X(i), Y(h)); ctx.lineTo(X(i), Y(l)); ctx.stroke();
+    const y1 = Y(Math.max(o, cl)), y2 = Y(Math.min(o, cl));
+    ctx.fillRect(X(i) - body / 2, y1, body, Math.max(1, y2 - y1));
+  }
+  // no-wick markers
+  c.nodes.forEach(([i, d]) => {
+    if (i > seenUpto(c, cur, labels)) return;
+    const [o, h, l] = c.c[i];
+    ctx.fillStyle = d === 'long' ? Cl.up : Cl.down;
+    ctx.beginPath();
+    if (d === 'long') { const y = Y(l) + 6; ctx.moveTo(X(i), y); ctx.lineTo(X(i) - 4, y + 7); ctx.lineTo(X(i) + 4, y + 7); }
+    else { const y = Y(h) - 6; ctx.moveTo(X(i), y); ctx.lineTo(X(i) - 4, y - 7); ctx.lineTo(X(i) + 4, y - 7); }
+    ctx.fill();
+  });
+  // no-wick opens still waiting for a retrace
+  c.nodes.forEach(([k, d]) => {
+    if (k > last || last - k > c.wait) return;
+    const st = c.setups.find(x => x[1] === k);
+    if (st && st[0] < last) return;            // already retraced earlier
+    const o = c.c[k][0];
+    ctx.strokeStyle = d === 'long' ? Cl.up : Cl.down; ctx.globalAlpha = 0.6; ctx.lineWidth = 1; ctx.setLineDash([2, 3]);
+    ctx.beginPath(); ctx.moveTo(X(k), Y(o)); ctx.lineTo(X(Math.min(last, k + c.wait)) + bw / 2, Y(o)); ctx.stroke();
+    ctx.setLineDash([]); ctx.globalAlpha = 1;
+  });
+  // saved decisions
+  const tg = css('--up');
+  Object.values(labels).forEach(lb => {
+    if (lb.case !== c.id || lb.retraceBar > last) return;
+    if (lb.decision === 'take') {
+      const oc = outcome(c, lb, seenUpto(c, cur, labels)), endBar = oc.bar !== null ? oc.bar : last;
+      const x0 = X(lb.retraceBar) - bw / 2, x1 = X(endBar) + bw / 2;
+      const line = (v, col, dash) => { ctx.strokeStyle = col; ctx.lineWidth = 1.5; ctx.setLineDash(dash || []);
+        ctx.beginPath(); ctx.moveTo(x0, Y(v)); ctx.lineTo(Math.max(x1, x0 + 3 * bw), Y(v)); ctx.stroke(); ctx.setLineDash([]); };
+      line(lb.entry, Cl.entry, [5, 3]); line(lb.stop, Cl.stop); line(oc.tp, tg);
+      ctx.fillStyle = Cl.entry; ctx.font = '600 11px -apple-system, sans-serif'; ctx.textBaseline = 'bottom'; ctx.textAlign = 'center';
+      ctx.fillText(lb.direction === 'long' ? 'LONG' : 'SHORT', X(lb.retraceBar), Math.min(Y(lb.entry), Y(lb.stop), Y(oc.tp)) - 3);
+      if (oc.result !== 'open') {
+        ctx.fillStyle = oc.result === 'tp' ? tg : Cl.stop; ctx.textBaseline = 'middle'; ctx.textAlign = 'left';
+        ctx.fillText(oc.result === 'tp' ? ' TP +1R' : ' SL −1R', x1 + 2, Y(oc.result === 'tp' ? oc.tp : lb.stop));
+      }
+    } else {
+      ctx.fillStyle = Cl.skip; ctx.font = '600 10px -apple-system, sans-serif'; ctx.textBaseline = 'top'; ctx.textAlign = 'center';
+      ctx.fillText('skip', X(lb.retraceBar), padT);
+    }
+  });
+  // stop being placed, with its 1:1 take profit
+  if (pendingStop && mode) {
+    const tp = 2 * mode.entry - pendingStop;
+    const seg = (v, col, label) => { ctx.strokeStyle = col; ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.moveTo(X(cur) - 3 * bw, Y(v)); ctx.lineTo(X(cur) + 6 * bw, Y(v)); ctx.stroke();
+      ctx.fillStyle = col; ctx.textAlign = 'left'; ctx.textBaseline = 'middle'; ctx.font = '600 11px -apple-system, sans-serif';
+      ctx.fillText(label + ' ' + px(v), X(cur) + 6 * bw + 4, Y(v)); };
+    seg(mode.entry, Cl.entry, 'entry'); seg(pendingStop, Cl.stop, 'stop'); seg(tp, tg, 'TP');
+  }
+  if (cur === c.c.length - 1) {
+    ctx.fillStyle = Cl.muted; ctx.textAlign = 'right'; ctx.textBaseline = 'top'; ctx.font = '12px -apple-system, sans-serif';
+    ctx.fillText('end of session', W - padR - 4, padT + 2);
+  }
+}
+
+function niceStep(x) { const p = Math.pow(10, Math.floor(Math.log10(x))), f = x / p; return (f < 1.5 ? 1 : f < 3 ? 2 : f < 7 ? 5 : 10) * p; }
+
+// ---------- decision panel ----------
+function panel() {
+  const c = C(), el = $('decide');
+  if (mode) {
+    const d = mode.direction, tp = pendingStop ? 2 * mode.entry - pendingStop : null;
+    el.innerHTML = `<h2>${d === 'long' ? 'Long' : 'Short'} at ${c.times[cur].slice(11)}</h2>
+      <p>Entry <b>${px(mode.entry)}</b>. Tap the chart where your stop goes${d === 'long' ? ' (below the entry)' : ' (above the entry)'}. The take profit is set at 1:1.</p>
+      <p id="stopInfo" class="muted">${pendingStop ? `Stop ${px(pendingStop)} · TP ${px(tp)} · ${(Math.abs(pendingStop - mode.entry) / 10).toFixed(1)} pips each way` : 'No stop set yet.'}</p>
+      <textarea id="note" placeholder="Why this trade? (optional)"></textarea>
+      <div class="row"><button class="primary" id="confirm" ${pendingStop ? '' : 'disabled'}>Save trade</button><button id="cancel">Cancel</button></div>`;
+    $('note').value = mode.note || '';
+    $('note').oninput = e => { mode.note = e.target.value; };
+    $('confirm').onclick = () => {
+      save({ case: c.id, bar: mode.nodeBar, retraceBar: cur, time: c.times[cur], noWickTime: c.times[mode.nodeBar],
+             direction: d, decision: 'take', v: 2, hindsight: mode.hindsight, fill: mode.fill, entry: mode.entry, stop: pendingStop, target: 2 * mode.entry - pendingStop,
+             stopPips: +(Math.abs(pendingStop - mode.entry) / 10).toFixed(1), node: mode.node, note: mode.note || '',
+             savedAt: new Date().toISOString() });
+      mode = null; pendingStop = null;
+    };
+    $('cancel').onclick = () => { mode = null; pendingStop = null; render(); };
+    return;
+  }
+  const next = pendingAt(c, cur, labels).slice(0, 1);
+  const here = c.setups.filter(x => x[0] === cur && labels[`${c.id}-${x[1]}`]).concat(next);
+  if (!here.length) {
+    const taken = Object.values(labels).filter(l => l.case === c.id && l.decision === 'take' && l.retraceBar <= cur);
+    const open = taken.map(l => [l, outcome(c, l, seenUpto(c, cur, labels))]).filter(([, o]) => o.result === 'open');
+    el.innerHTML = `<h2>${c.times[cur].slice(11)} NY</h2>
+      <p class="muted">No retrace to a no-wick open on this candle. Dotted lines are no-wick opens still waiting (up to ${c.wait} candles).</p>
+      ${open.length ? `<p>${open.length} trade${open.length > 1 ? 's' : ''} still open.</p>` : ''}
+      <p class="muted">Use <b>Next retrace ▶▶</b> to jump to the next retrace, or <b>Trade here</b> for a trade on this candle anyway.</p>`;
+    return;
+  }
+  el.innerHTML = here.map(([rb, nb, d, entry], k) => {
+    const done = labels[`${c.id}-${nb}`];
+    return `<div style="${k ? 'border-top:1px solid var(--line);padding-top:10px;margin-top:10px' : ''}">
+      <h2>Retrace to the ${d === 'long' ? '▲ bullish' : '▼ bearish'} no-wick from ${c.times[nb].slice(11)}</h2>
+      <p>Price is back at its open${entry !== c.c[nb][0] ? ` (within ${(Math.abs(entry - c.c[nb][0]) / 10).toFixed(1)} pips)` : ''}. Would you go <b>${d}</b> here at ${px(entry)}?</p>
+      ${done ? `<p><b>${done.decision === 'take' ? `Taken: stop ${done.stopPips} pips` : 'Skipped'}</b>${done.note ? ' · ' + esc(done.note) : ''}</p>
+               <div class="row"><button data-undo="${nb}">Change this</button></div>`
+             : `<textarea data-note="${nb}" placeholder="Why take / why skip? (optional)"></textarea>
+               <div class="row"><button class="take" data-take="${nb}">Take</button><button data-skip="${nb}">Skip</button></div>`}
+    </div>`;
+  }).join('') + `<div class="row"><button class="primary" id="go">Next retrace ▶▶</button></div>`;
+  $('go').onclick = jump;
+  el.querySelectorAll('[data-take]').forEach(b => b.onclick = () => {
+    const nb = +b.dataset.take, st = here.find(x => x[1] === nb);
+    mode = { direction: st[2], entry: st[3], fill: 'level', hindsight: hindsight(cur), nodeBar: nb, node: true, note: el.querySelector(`[data-note="${nb}"]`).value };
+    render();
+  });
+  el.querySelectorAll('[data-skip]').forEach(b => b.onclick = () => {
+    const nb = +b.dataset.skip, st = here.find(x => x[1] === nb);
+    save({ case: c.id, bar: nb, retraceBar: cur, time: c.times[cur], noWickTime: c.times[nb], direction: st[2],
+           decision: 'skip', v: 2, hindsight: hindsight(cur), node: true, note: el.querySelector(`[data-note="${nb}"]`).value, savedAt: new Date().toISOString() });
+  });
+  el.querySelectorAll('[data-undo]').forEach(b => b.onclick = () => remove(`${c.id}-${b.dataset.undo}`));
+}
+
+function hereTrade() {
+  const c = C(), el = $('decide');
+  mode = null; pendingStop = null; render();
+  el.innerHTML = `<h2>Trade at ${c.times[cur].slice(11)}?</h2>
+    <p>Entry at the current price (${px(viewCandle(c, cur, cur, labels)[3])}). Which direction?</p>
+    <div class="row"><button class="take" id="hl">Long</button><button class="take" id="hs">Short</button><button id="hc">Cancel</button></div>`;
+  const go = d => { mode = { direction: d, entry: viewCandle(c, cur, cur, labels)[3], fill: pendingAt(c, cur, labels).length ? 'level' : 'close', hindsight: hindsight(cur + 1), nodeBar: cur, node: false, note: '(not a marked no-wick) ' }; render(); };
+  $('hl').onclick = () => go('long'); $('hs').onclick = () => go('short'); $('hc').onclick = render;
+}
+
+function picks() {
+  const c = C(), rows = Object.values(labels).filter(l => l.case === c.id).sort((a, b) => a.bar - b.bar);
+  $('picks').innerHTML = rows.length ? rows.map(l => { const oc = l.decision === 'take' ? outcome(c, l, seenUpto(c, cur, labels)) : null;
+      return `<div>${esc(l.time.slice(11))} · ${l.decision === 'take' ? `<b>${esc(l.direction)}</b>, stop ${esc(l.stopPips)} pips${oc.result === 'tp' ? ' · TP hit' : oc.result === 'stop' ? ' · stopped out' : ''}` : 'skip'}${l.note ? ' · ' + esc(l.note) : ''}</div>`; }).join('')
+                                    : '<span class="muted">None yet.</span>';
+}
+
+// ---------- events ----------
+$('prevCase').onclick = () => setCase(ci - 1);
+$('nextCase').onclick = () => setCase(ci + 1);
+$('back').onclick = () => step(-1);
+$('fwd').onclick = () => step(1);
+$('jump').onclick = jump;
+$('here').onclick = hereTrade;
+$('chart').addEventListener('click', e => {
+  if (!mode || !geom) return;
+  const r = $('chart').getBoundingClientRect(), y = e.clientY - r.top;
+  const v = geom.hi - (y - geom.padT) / (geom.H - geom.padT - geom.padB) * (geom.hi - geom.lo);
+  const ok = mode.direction === 'long' ? v < mode.entry : v > mode.entry;
+  if (!ok) { $('stopInfo').textContent = `The stop must be ${mode.direction === 'long' ? 'below' : 'above'} the entry.`; return; }
+  pendingStop = Math.round(v); render();
+});
+document.addEventListener('keydown', e => {
+  if (e.target.tagName === 'TEXTAREA') return;
+  if (e.key === 'ArrowRight') step(1);
+  if (e.key === 'ArrowLeft') step(-1);
+  if (e.key === ' ') { e.preventDefault(); jump(); }
+});
+window.addEventListener('resize', render);
+
+fetch('cases.json').then(r => r.json()).then(cs => {
+  cases = cs;
+  let saved = 0; try { saved = +localStorage.getItem('nowick-case') || 0; } catch (e) {}
+  const latest = Math.max(...cases.map(x => x.round || 1));
+  const first = cases.findIndex(x => (x.round || 1) === latest);   // open on the newest round
+  ci = Math.max(first, Math.min(saved, cases.length - 1)); cur = C().start;
+  render(); initStore();
+}).catch(() => { $('sub').textContent = 'Could not load the cases.'; });
+</script>
+</body>
+</html>

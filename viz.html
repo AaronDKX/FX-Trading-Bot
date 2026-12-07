@@ -1,0 +1,319 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>NoWick trade viewer</title>
+<style>
+  :root {
+    --bg: #fbfbfa; --panel: #ffffff; --ink: #1d1d1b; --muted: #6b6b66; --line: #e4e3df;
+    --up: #2f8f5b; --down: #c8463d; --entry: #2b62c9; --stop: #c8463d; --target: #2f8f5b;
+    --wait: rgba(43, 98, 201, 0.07); --sig: #e0a400; --swing: #8a8a84;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #161614; --panel: #1f1f1d; --ink: #ecebe6; --muted: #9b9a94; --line: #34332f;
+      --up: #4fb47d; --down: #e0675e; --entry: #6c98ec; --stop: #e0675e; --target: #4fb47d;
+      --wait: rgba(108, 152, 236, 0.10); --sig: #f0c040; --swing: #8f8e88;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink);
+         font: 14px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+  header { padding: 14px 18px 8px; display: flex; flex-wrap: wrap; gap: 10px 18px; align-items: center; }
+  h1 { font-size: 16px; margin: 0; font-weight: 600; }
+  .controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  select, button { font: inherit; color: var(--ink); background: var(--panel); border: 1px solid var(--line);
+                   border-radius: 7px; padding: 5px 10px; cursor: pointer; }
+  button:disabled { opacity: .4; cursor: default; }
+  .seg { display: inline-flex; border: 1px solid var(--line); border-radius: 7px; overflow: hidden; }
+  .seg button { border: 0; border-radius: 0; border-right: 1px solid var(--line); }
+  .seg button:last-child { border-right: 0; }
+  .seg button.on { background: var(--ink); color: var(--bg); }
+  .stats { color: var(--muted); font-size: 13px; padding: 0 18px 8px; }
+  main { display: grid; grid-template-columns: minmax(0, 1fr) 290px; gap: 14px; padding: 0 18px 18px; }
+  @media (max-width: 820px) { main { grid-template-columns: minmax(0, 1fr); } }
+  .chartbox { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 8px; min-width: 0; }
+  canvas { width: 100%; height: 480px; display: block; touch-action: pan-y; }
+  @media (max-width: 820px) { canvas { height: 360px; } }
+  aside { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 14px; }
+  aside h2 { font-size: 15px; margin: 0 0 8px; }
+  .badge { display: inline-block; padding: 1px 8px; border-radius: 99px; font-size: 12px; font-weight: 600; color: #fff; }
+  dl { display: grid; grid-template-columns: auto 1fr; gap: 3px 10px; margin: 10px 0; font-size: 13px; }
+  dt { color: var(--muted); } dd { margin: 0; font-variant-numeric: tabular-nums; }
+  ol.steps { padding-left: 18px; margin: 8px 0 0; font-size: 13px; }
+  ol.steps li { margin-bottom: 6px; }
+  .legend { display: flex; flex-wrap: wrap; gap: 6px 14px; font-size: 12px; color: var(--muted); padding: 6px 4px 0; }
+  .legend span::before { content: ""; display: inline-block; width: 14px; height: 3px; margin-right: 5px; vertical-align: middle; background: var(--c); }
+  .legend span.dot::before { width: 8px; height: 8px; border-radius: 50%; }
+  .muted { color: var(--muted); }
+</style>
+</head>
+<body>
+<header>
+  <h1 id="title">NoWick trade viewer</h1>
+  <div class="controls">
+    <div class="seg" id="tfs"></div>
+    <div class="seg" id="filter">
+      <button data-f="all" class="on">All</button><button data-f="win">Wins</button><button data-f="loss">Losses</button>
+    </div>
+    <button id="prev" aria-label="Previous trade">← Prev</button>
+    <span id="pos" class="muted"></span>
+    <button id="next" aria-label="Next trade">Next →</button>
+  </div>
+</header>
+<div class="stats" id="stats"></div>
+<main>
+  <div class="chartbox">
+    <canvas id="chart"></canvas>
+    <div class="legend">
+      <span style="--c: var(--sig)">no-wick candle</span>
+      <span style="--c: var(--wait)">wait for retrace (max 9 bars)</span>
+      <span style="--c: var(--entry)">entry</span>
+      <span style="--c: var(--stop)">stop</span>
+      <span style="--c: var(--target)">target (1:1)</span>
+      <span class="dot" style="--c: var(--swing)">swing known at signal</span>
+    </div>
+  </div>
+  <aside id="info"></aside>
+</main>
+<script>
+const SCALE = 100000;
+let meta, tf, all = [], list = [], idx = 0, filt = 'all';
+const cache = {};
+const $ = id => document.getElementById(id);
+const css = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+const px = v => (v / SCALE).toFixed(5);
+const pips = v => (v / 10).toFixed(1);
+
+async function load(name) {
+  if (!cache[name]) cache[name] = await (await fetch(name + '.json')).json();
+  return cache[name];
+}
+
+async function init() {
+  meta = await load('meta');
+  $('title').textContent = `NoWick trade viewer · ${meta.pair}`;
+  const tfs = Object.keys(meta.timeframes);
+  $('tfs').innerHTML = tfs.map(t => `<button data-tf="${t}">${t}</button>`).join('');
+  $('tfs').onclick = e => { if (e.target.dataset.tf) setTf(e.target.dataset.tf); };
+  $('filter').onclick = e => {
+    if (!e.target.dataset.f) return;
+    filt = e.target.dataset.f;
+    [...$('filter').children].forEach(b => b.classList.toggle('on', b === e.target));
+    applyFilter(); idx = 0; draw();
+  };
+  $('prev').onclick = () => step(-1);
+  $('next').onclick = () => step(1);
+  document.addEventListener('keydown', e => {
+    if (e.key === 'ArrowLeft') step(-1);
+    if (e.key === 'ArrowRight') step(1);
+  });
+  let sx = null;
+  $('chart').addEventListener('touchstart', e => { sx = e.touches[0].clientX; }, { passive: true });
+  $('chart').addEventListener('touchend', e => {
+    if (sx === null) return;
+    const dx = e.changedTouches[0].clientX - sx; sx = null;
+    if (Math.abs(dx) > 50) step(dx < 0 ? 1 : -1);
+  });
+  window.addEventListener('resize', draw);
+  matchMedia('(prefers-color-scheme: dark)').addEventListener('change', draw);
+  const start = location.hash.slice(1);
+  setTf(tfs.includes(start) ? start : (tfs.includes('H1') ? 'H1' : tfs[0]));
+}
+
+async function setTf(t) {
+  tf = t;
+  [...$('tfs').children].forEach(b => b.classList.toggle('on', b.dataset.tf === t));
+  try { history.replaceState(null, '', '#' + t); } catch (e) {}
+  all = await load(t);
+  const m = meta.timeframes[t];
+  $('stats').textContent = `${t}: ${m.trades} trades, ${(100 * m.wins / Math.max(1, m.trades)).toFixed(1)}% wins, ` +
+    `${m.totalR >= 0 ? '+' : ''}${m.totalR.toFixed(0)}R total, max drawdown ${m.maxDD.toFixed(0)}R, before spread · ` +
+    `data ${m.from.slice(0, 10)} to ${m.to.slice(0, 10)} · swing = ${meta.swingBars} bars each side · min stop ${meta.minStopPips} pips · trend must make a new extreme within ${meta.maxAge} bars · ${meta.sessions ? 'entries only 00:00–09:00 and 10:30–14:00 New York (20:00–09:00 SGT minus NYSE open)' : 'all hours'}${meta.news ? ' · no entries within 1 hour of red-folder ' + meta.pair.slice(0, 3) + '/' + meta.pair.slice(3) + ' news' : ''}`;
+  applyFilter(); idx = 0; draw();
+}
+
+function applyFilter() {
+  list = all.map((t, i) => [t, i]).filter(([t]) =>
+    filt === 'all' || (filt === 'win' ? t.r > 0 : t.r !== null && t.r <= 0));
+}
+
+function step(d) {
+  if (!list.length) return;
+  idx = Math.max(0, Math.min(list.length - 1, idx + d));
+  draw();
+}
+
+function draw() {
+  $('prev').disabled = idx <= 0;
+  $('next').disabled = idx >= list.length - 1;
+  $('pos').textContent = list.length ? `${idx + 1} / ${list.length}` : '0 / 0';
+  const cv = $('chart'), ctx = cv.getContext('2d');
+  const dpr = window.devicePixelRatio || 1, W = cv.clientWidth, H = cv.clientHeight;
+  cv.width = W * dpr; cv.height = H * dpr; ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, W, H);
+  if (!list.length) { $('info').innerHTML = '<p class="muted">No trades match this filter.</p>'; return; }
+  const [t, n] = list[idx];
+  drawChart(ctx, W, H, t);
+  drawInfo(t, n);
+}
+
+function drawChart(ctx, W, H, t) {
+  const C = {
+    ink: css('--ink'), muted: css('--muted'), line: css('--line'), up: css('--up'), down: css('--down'),
+    entry: css('--entry'), stop: css('--stop'), target: css('--target'), wait: css('--wait'),
+    sig: css('--sig'), swing: css('--swing'),
+  };
+  const padL = 8, padR = 62, padT = 14, padB = 26;
+  const nb = t.c.length;
+  let lo = Math.min(t.stop, t.target), hi = Math.max(t.stop, t.target);
+  t.c.forEach(c => { lo = Math.min(lo, c[2]); hi = Math.max(hi, c[1]); });
+  const span = hi - lo || 1; lo -= span * 0.06; hi += span * 0.06;
+  const bw = (W - padL - padR) / nb;
+  const X = i => padL + (i + 0.5) * bw;
+  const Y = v => padT + (hi - v) / (hi - lo) * (H - padT - padB);
+
+  // price grid
+  ctx.font = '11px -apple-system, sans-serif'; ctx.textBaseline = 'middle';
+  const stepP = niceStep((hi - lo) / 6);
+  for (let v = Math.ceil(lo / stepP) * stepP; v <= hi; v += stepP) {
+    ctx.strokeStyle = C.line; ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.moveTo(padL, Y(v)); ctx.lineTo(W - padR, Y(v)); ctx.stroke();
+    ctx.fillStyle = C.muted; ctx.fillText(px(v), W - padR + 6, Y(v));
+  }
+  // time labels
+  ctx.textBaseline = 'top'; ctx.textAlign = 'center';
+  const every = Math.max(1, Math.round(nb / 6));
+  for (let i = 0; i < nb; i += every) ctx.fillText(t.times[i].slice(5, 16).replace('.', '/'), X(i), H - padB + 8);
+  ctx.textAlign = 'left';
+
+  // wait window: signal to entry
+  ctx.fillStyle = C.wait;
+  ctx.fillRect(X(t.sig) - bw / 2, padT, (t.ent - t.sig + 1) * bw, H - padT - padB);
+
+  // trade levels from entry to exit
+  const xEnd = t.exit !== null ? X(t.exit) + bw / 2 : W - padR;
+  const level = (v, col, label, dash) => {
+    ctx.strokeStyle = col; ctx.lineWidth = 1.5; ctx.setLineDash(dash || []);
+    ctx.beginPath(); ctx.moveTo(X(t.sig) - bw / 2, Y(v)); ctx.lineTo(xEnd, Y(v)); ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.fillStyle = col; ctx.textBaseline = 'middle';
+    ctx.fillRect(W - padR + 2, Y(v) - 8, padR - 4, 16);
+    ctx.fillStyle = '#fff'; ctx.fillText(label, W - padR + 6, Y(v));
+  };
+  ctx.globalAlpha = 0.10;
+  ctx.fillStyle = C.target; ctx.fillRect(X(t.ent) - bw / 2, Math.min(Y(t.entry), Y(t.target)), xEnd - X(t.ent) + bw / 2, Math.abs(Y(t.target) - Y(t.entry)));
+  ctx.fillStyle = C.stop; ctx.fillRect(X(t.ent) - bw / 2, Math.min(Y(t.entry), Y(t.stop)), xEnd - X(t.ent) + bw / 2, Math.abs(Y(t.stop) - Y(t.entry)));
+  ctx.globalAlpha = 1;
+  level(t.target, C.target, 'target');
+  level(t.stop, C.stop, 'stop');
+  level(t.entry, C.entry, 'entry', [5, 4]);
+
+  // candles
+  const body = Math.max(1, bw * 0.62);
+  t.c.forEach(([o, h, l, c], i) => {
+    const col = c >= o ? C.up : C.down;
+    ctx.strokeStyle = col; ctx.fillStyle = col; ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.moveTo(X(i), Y(h)); ctx.lineTo(X(i), Y(l)); ctx.stroke();
+    const y1 = Y(Math.max(o, c)), y2 = Y(Math.min(o, c));
+    ctx.fillRect(X(i) - body / 2, y1, body, Math.max(1, y2 - y1));
+  });
+  // no-wick candle highlight
+  const s = t.c[t.sig];
+  ctx.strokeStyle = C.sig; ctx.lineWidth = 2;
+  ctx.strokeRect(X(t.sig) - body / 2 - 3, Y(s[1]) - 3, body + 6, Y(s[2]) - Y(s[1]) + 6);
+
+  // swings known at the signal bar
+  const marker = (i, v, isHigh) => {
+    ctx.fillStyle = C.swing;
+    ctx.beginPath(); ctx.arc(X(i), isHigh ? Y(v) - 9 : Y(v) + 9, 3, 0, 7); ctx.fill();
+  };
+  t.highs.forEach(([i, v]) => marker(i, v, true));
+  t.lows.forEach(([i, v]) => marker(i, v, false));
+  const up = t.dir === 'long';
+  // break-of-structure level: a close beyond it would have ended the trend
+  ctx.strokeStyle = C.muted; ctx.lineWidth = 1; ctx.setLineDash([2, 4]);
+  ctx.beginPath(); ctx.moveTo(padL, Y(t.breakLevel)); ctx.lineTo(X(t.sig), Y(t.breakLevel)); ctx.stroke(); ctx.setLineDash([]);
+  ctx.font = '11px -apple-system, sans-serif'; ctx.fillStyle = C.muted; ctx.textAlign = 'left';
+  ctx.textBaseline = up ? 'top' : 'bottom';
+  ctx.fillText('trend ends on a close ' + (up ? 'below' : 'above'), padL + 4, Y(t.breakLevel) + (up ? 3 : -3));
+  // latest trend extreme (newest HH in an uptrend, newest LL in a downtrend)
+  if (t.ext >= 0) {
+    const v = up ? t.c[t.ext][1] : t.c[t.ext][2];
+    ctx.font = '600 11px -apple-system, sans-serif'; ctx.fillStyle = C.ink; ctx.textAlign = 'center';
+    ctx.textBaseline = up ? 'bottom' : 'top';
+    ctx.fillText(up ? 'HH' : 'LL', X(t.ext), up ? Y(v) - 4 : Y(v) + 4);
+  }
+  // stop swing
+  if (t.stopSwing !== null && t.stopSwing >= 0) {
+    const v = up ? t.c[t.stopSwing][2] : t.c[t.stopSwing][1];
+    ctx.strokeStyle = C.stop; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.arc(X(t.stopSwing), up ? Y(v) + 9 : Y(v) - 9, 7, 0, 7); ctx.stroke();
+    ctx.setLineDash([3, 3]); ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.moveTo(X(t.stopSwing), Y(v)); ctx.lineTo(X(t.sig), Y(t.stop)); ctx.stroke(); ctx.setLineDash([]);
+  }
+  // entry and exit markers
+  ctx.textAlign = 'center';
+  ctx.fillStyle = C.entry; ctx.beginPath(); ctx.arc(X(t.ent), Y(t.entry), 4.5, 0, 7); ctx.fill();
+  if (t.exit !== null) {
+    const v = t.r > 0 ? t.target : t.stop;
+    ctx.fillStyle = t.r > 0 ? C.target : C.stop;
+    ctx.beginPath(); ctx.arc(X(t.exit), Y(v), 5, 0, 7); ctx.fill();
+  }
+}
+
+function sessionName(time) {
+  const [h, m] = time.slice(-5).split(':').map(Number), x = h * 60 + m;
+  const sgt = time.slice(-5) + ' NY';
+  if (x < 180) return 'Late Asia · ' + sgt;
+  if (x < 480) return 'London · ' + sgt;
+  if (x < 840) return 'New York · ' + sgt;
+  return 'Outside sessions · ' + sgt;
+}
+
+function niceStep(x) {
+  const p = Math.pow(10, Math.floor(Math.log10(x))), f = x / p;
+  return (f < 1.5 ? 1 : f < 3 ? 2 : f < 7 ? 5 : 10) * p;
+}
+
+function drawInfo(t, n) {
+  const long = t.dir === 'long';
+  const win = t.r > 0, open = t.r === null;
+  const risk = Math.abs(t.entry - t.stop);
+  const wait = t.ent - t.sig;
+  const legs = meta.stopRule === 4
+    ? `the last completed retracement before the one the no-wick candle is part of, at least ${meta.minStopPips} pips from the entry`
+    : t.legsBack === 0 ? 'the swing that started this leg'
+             : `${t.legsBack} leg${t.legsBack > 1 ? 's' : ''} back (the nearer swing was under ${meta.minStopPips} pips away)`;
+  const bars = t.exit !== null ? t.exit - t.ent + 1 : null;
+  $('info').innerHTML = `
+    <h2>Trade #${n + 1} · ${long ? 'Long' : 'Short'}
+      <span class="badge" style="background:${open ? 'var(--muted)' : win ? 'var(--target)' : 'var(--stop)'}">
+      ${open ? 'open' : (win ? '+' : '') + t.r.toFixed(1) + 'R'}</span></h2>
+    <dl>
+      <dt>Signal</dt><dd>${t.times[t.sig]}</dd>
+      <dt>Entry</dt><dd>${px(t.entry)} · ${t.times[t.ent]}</dd>
+      <dt>Stop</dt><dd>${px(t.stop)} (${pips(risk)} pips)</dd>
+      <dt>Target</dt><dd>${px(t.target)}</dd>
+      <dt>Session</dt><dd>${sessionName(t.times[t.ent])}</dd>
+      <dt>Exit</dt><dd>${t.exit !== null ? t.times[t.exit] + ` (${bars} bar${bars > 1 ? 's' : ''})` : 'outside this window'}</dd>
+    </dl>
+    <ol class="steps">
+      <li><b>Trend:</b> ${long ? 'up' : 'down'}, and no close ${long ? 'below the last swing low' : 'above the last swing high'}
+        (${px(t.breakLevel)}, dotted line) has broken it. Its newest ${long ? 'higher high' : 'lower low'} (${long ? 'HH' : 'LL'})
+        was ${t.age === 0 ? 'on the signal candle itself' : t.age + ' bar' + (t.age > 1 ? 's' : '') + ' before the signal'};
+        more than ${meta.maxAge} bars without one counts as a stalled trend and is skipped. Dots are swings the code could see at the signal bar.</li>
+      <li><b>No-wick candle</b> (gold box): ${long ? 'bullish, opened at its low' : 'bearish, opened at its high'},
+        so it has no shadow against the trend.</li>
+      <li><b>Entry:</b> a limit at the no-wick candle's open (${px(t.entry)}). Price came back to it
+        ${wait === 1 ? 'on the next bar' : `${wait} bars later`} (blue shading).</li>
+      <li><b>Stop:</b> beyond the ${long ? 'low' : 'high'} circled in red: ${legs}.</li>
+      <li><b>Target:</b> 1:1, the same distance as the stop. If one bar touches both, the stop counts first.</li>
+    </ol>`;
+}
+
+init().catch(e => { $('info').innerHTML = '<p>Could not load the trade data.</p>'; console.error(e); });
+</script>
+</body>
+</html>

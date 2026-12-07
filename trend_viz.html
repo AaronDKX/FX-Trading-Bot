@@ -1,0 +1,329 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>NoWick trend check</title>
+<style>
+  :root {
+    --bg: #fbfbfa; --panel: #ffffff; --ink: #1d1d1b; --muted: #6b6b66; --line: #e4e3df;
+    --up: #2f8f5b; --down: #c8463d; --upbg: rgba(47, 143, 91, 0.13); --downbg: rgba(200, 70, 61, 0.12);
+    --stale: rgba(120, 120, 110, 0.10); --bos: #2b62c9; --sel: #e0a400; --wait: rgba(120, 120, 110, 0.16);
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #161614; --panel: #1f1f1d; --ink: #ecebe6; --muted: #9b9a94; --line: #34332f;
+      --up: #4fb47d; --down: #e0675e; --upbg: rgba(79, 180, 125, 0.16); --downbg: rgba(224, 103, 94, 0.15);
+      --stale: rgba(200, 200, 190, 0.08); --bos: #6c98ec; --sel: #f0c040; --wait: rgba(200, 200, 190, 0.14);
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink);
+         font: 14px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+  header { padding: 14px 18px 6px; display: flex; flex-wrap: wrap; gap: 10px 16px; align-items: center; }
+  h1 { font-size: 16px; margin: 0; font-weight: 600; }
+  .controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  select, button, input { font: inherit; color: var(--ink); background: var(--panel); border: 1px solid var(--line);
+                          border-radius: 7px; padding: 5px 10px; }
+  button { cursor: pointer; } button:disabled { opacity: .4; cursor: default; }
+  .seg { display: inline-flex; border: 1px solid var(--line); border-radius: 7px; overflow: hidden; }
+  .seg button { border: 0; border-radius: 0; border-right: 1px solid var(--line); }
+  .seg button:last-child { border-right: 0; }
+  .seg button.on { background: var(--ink); color: var(--bg); }
+  .sub { color: var(--muted); font-size: 13px; padding: 0 18px 8px; }
+  main { display: grid; grid-template-columns: minmax(0, 1fr) 300px; gap: 14px; padding: 0 18px 18px; }
+  @media (max-width: 860px) { main { grid-template-columns: minmax(0, 1fr); } }
+  .chartbox { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 8px; min-width: 0; }
+  canvas { width: 100%; height: 500px; display: block; touch-action: pan-y; cursor: crosshair; }
+  @media (max-width: 860px) { canvas { height: 380px; } }
+  aside { display: flex; flex-direction: column; gap: 14px; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 14px; font-size: 13px; }
+  .card h2 { font-size: 14px; margin: 0 0 8px; }
+  .card ol { padding-left: 18px; margin: 0; } .card li { margin-bottom: 6px; }
+  .legend { display: flex; flex-wrap: wrap; gap: 6px 14px; font-size: 12px; color: var(--muted); padding: 6px 4px 0; }
+  .sw { display: inline-block; width: 14px; height: 10px; border-radius: 2px; vertical-align: middle; margin-right: 5px; }
+  .muted { color: var(--muted); }
+  b.up { color: var(--up); } b.down { color: var(--down); }
+</style>
+</head>
+<body>
+<header>
+  <h1 id="title">Trend check</h1>
+  <div class="controls">
+    <div class="seg" id="tfs"></div>
+    <label class="muted">Margin <select id="margin" aria-label="Pip margin"></select></label>
+    <label class="muted">New trend after <select id="confirm" aria-label="Flip confirmation">
+      <option value="bos1">1 break</option><option value="bos2">2 breaks</option>
+      <option value="hold4">break + 4 candles hold</option><option value="hold8">break + 8 candles hold</option>
+    </select></label>
+    <select id="size" aria-label="Candles per page">
+      <option value="80">80 candles</option><option value="140" selected>140 candles</option><option value="240">240 candles</option>
+    </select>
+    <button id="prev">← Earlier</button>
+    <button id="next">Later →</button>
+    <input id="jump" type="date" aria-label="Jump to date">
+  </div>
+</header>
+<div class="sub"><span id="sub"></span> · <b id="changeCount"></b></div>
+<main>
+  <div class="chartbox">
+    <canvas id="chart"></canvas>
+    <div class="legend">
+      <span><span class="sw" style="background: var(--upbg)"></span>code says uptrend</span>
+      <span><span class="sw" style="background: var(--downbg)"></span>code says downtrend</span>
+      <span><span class="sw" style="background: repeating-linear-gradient(45deg, var(--stale) 0 3px, transparent 3px 6px); border: 1px solid var(--line)"></span>stalled: no trades</span>
+      <span><span class="sw" style="background: var(--wait)"></span>break seen, waiting for confirmation (no trades)</span>
+      <span><span class="sw" style="background: var(--bos); height: 2px"></span>break of structure</span>
+      <span>HH / HL / LH / LL = swing labels · EH / EL = within the margin of the previous one (counts as equal)</span>
+    </div>
+  </div>
+  <aside>
+    <div class="card" id="info"><h2>Tap a candle</h2><p class="muted">Tap or click any candle to see what the code thinks at that moment and why.</p></div>
+    <div class="card">
+      <h2>How the code decides the trend</h2>
+      <ol>
+        <li><b>Swings.</b> A swing high is a candle whose high is above the <span id="n1">3</span> candles on each side. A swing low is the mirror image. A swing is only known <span id="n2">3</span> candles later, once those candles have formed.</li>
+        <li><b>Labels.</b> Each swing high is compared with the previous swing high, each swing low with the previous swing low. It only counts as higher or lower if it clears the previous one by the margin (<span class="mg">0</span> pips); otherwise it is equal (EH / EL).</li>
+        <li><b>Start.</b> At the very start of the data, the trend begins once the last two swing highs and last two swing lows are both higher (up) or both lower (down).</li>
+        <li><b>Break of structure.</b> In an uptrend, a candle <i>closing</i> below the last known swing low by at least the margin (<span class="mg">0</span> pips). In a downtrend, a close above the last known swing high by the margin.</li>
+        <li><b>New trend.</b> <span id="confText"></span></li>
+        <li><b>Stalled.</b> If an uptrend has made no new high (or a downtrend no new low) for more than <span id="age1">9</span> candles, it is treated as stalled and no trades are taken (hatched).</li>
+      </ol>
+    </div>
+  </aside>
+</main>
+<script>
+const SCALE = 100000;
+let meta, tf, D, start = 0, size = 140, sel = null, margin = 3, conf = 'bos2';
+const cache = {};
+const $ = id => document.getElementById(id);
+const css = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+const px = v => (v / SCALE).toFixed(5);
+let geom = null;
+
+async function load(name) {
+  if (!cache[name]) cache[name] = await (await fetch(name + '.json')).json();
+  return cache[name];
+}
+
+async function init() {
+  meta = await load('meta');
+  $('title').textContent = `Trend check · ${meta.pair}`;
+  $('n1').textContent = $('n2').textContent = meta.swingBars;
+  $('age1').textContent = meta.maxAge;
+  $('tfs').innerHTML = meta.timeframes.map(t => `<button data-tf="${t}">${t}</button>`).join('');
+  $('tfs').onclick = e => { if (e.target.dataset.tf) setTf(e.target.dataset.tf); };
+  $('margin').innerHTML = meta.margins.map(m => `<option value="${m}">${m} pips</option>`).join('');
+  $('margin').value = margin; $('confirm').value = conf;
+  $('margin').onchange = () => { margin = +$('margin').value; reload(); };
+  $('confirm').onchange = () => { conf = $('confirm').value; reload(); };
+  $('size').onchange = () => { size = +$('size').value; clamp(); draw(); };
+  $('prev').onclick = () => move(-1);
+  $('next').onclick = () => move(1);
+  $('jump').onchange = () => {
+    const v = $('jump').value.replaceAll('-', '.');
+    const i = D.times.findIndex(t => t >= v);
+    if (i >= 0) { start = i; clamp(); sel = null; draw(); }
+  };
+  document.addEventListener('keydown', e => {
+    if (e.target.tagName === 'INPUT') return;
+    if (e.key === 'ArrowLeft') move(-1);
+    if (e.key === 'ArrowRight') move(1);
+  });
+  const cv = $('chart');
+  cv.addEventListener('click', e => {
+    if (!geom) return;
+    const r = cv.getBoundingClientRect();
+    const i = Math.floor((e.clientX - r.left - geom.padL) / geom.bw);
+    if (i >= 0 && i < geom.nb) { sel = start + i; draw(); }
+  });
+  let sx = null;
+  cv.addEventListener('touchstart', e => { sx = e.touches[0].clientX; }, { passive: true });
+  cv.addEventListener('touchend', e => {
+    if (sx === null) return;
+    const dx = e.changedTouches[0].clientX - sx; sx = null;
+    if (Math.abs(dx) > 60) move(dx < 0 ? 1 : -1);
+  });
+  window.addEventListener('resize', draw);
+  matchMedia('(prefers-color-scheme: dark)').addEventListener('change', draw);
+  const h = location.hash.slice(1);
+  setTf(meta.timeframes.includes(h) ? h : (meta.timeframes.includes('M15') ? 'M15' : meta.timeframes[0]));
+}
+
+async function setTf(t) {
+  const keepTime = D ? D.times[start] : null;
+  tf = t;
+  [...$('tfs').children].forEach(b => b.classList.toggle('on', b.dataset.tf === t));
+  try { history.replaceState(null, '', '#' + t); } catch (e) {}
+  await reload(keepTime);
+}
+
+async function reload(keepTime) {
+  const k = keepTime || (D ? D.times[start] : null);
+  const base = await load(tf), v = await load(`${tf}_${margin}_${conf}`);
+  D = Object.assign({}, base, v);
+  start = k ? Math.max(0, D.times.findIndex(x => x >= k)) : 0;
+  document.querySelectorAll('.mg').forEach(e => e.textContent = margin);
+  $('confText').textContent = {
+    bos1: 'The first break of structure flips the trend straight away.',
+    bos2: 'The first break only starts a waiting period (grey). The trend flips on a second break the same way: a close beyond a new swing that formed after the first break. If price breaks the other way first, the old trend carries on.',
+    hold4: 'The first break starts a waiting period (grey). The trend flips if the next 4 candles all close beyond the broken level. A close back through it cancels, and the old trend carries on.',
+    hold8: 'The first break starts a waiting period (grey). The trend flips if the next 8 candles all close beyond the broken level. A close back through it cancels, and the old trend carries on.',
+  }[conf];
+  const changes = D.events.filter(e => e.kind === 'bos' || e.kind === 'confirm').length;
+  $('changeCount').textContent = `${changes} trend changes in this period with these settings`;
+  clamp(); draw();
+}
+
+function clamp() { start = Math.max(0, Math.min(D.c.length - size, start)); }
+function move(d) { start += d * Math.round(size * 0.75); clamp(); sel = null; draw(); }
+
+function draw() {
+  const cv = $('chart'), ctx = cv.getContext('2d');
+  const dpr = window.devicePixelRatio || 1, W = cv.clientWidth, H = cv.clientHeight;
+  cv.width = W * dpr; cv.height = H * dpr; ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, W, H);
+  const C = { ink: css('--ink'), muted: css('--muted'), line: css('--line'), up: css('--up'), down: css('--down'),
+              upbg: css('--upbg'), downbg: css('--downbg'), stale: css('--stale'), bos: css('--bos'), sel: css('--sel') };
+  const end = Math.min(D.c.length, start + size), nb = end - start;
+  const padL = 6, padR = 62, padT = 22, padB = 26;
+  let lo = Infinity, hi = -Infinity;
+  for (let i = start; i < end; i++) { lo = Math.min(lo, D.c[i][2]); hi = Math.max(hi, D.c[i][1]); }
+  const sp = hi - lo || 1; lo -= sp * 0.08; hi += sp * 0.08;
+  const bw = (W - padL - padR) / nb;
+  const X = i => padL + (i - start + 0.5) * bw;
+  const Y = v => padT + (hi - v) / (hi - lo) * (H - padT - padB);
+  geom = { padL, bw, nb };
+
+  // trend background, one column per candle
+  const wait = css('--wait');
+  for (let i = start; i < end; i++) {
+    const tr = D.trend[i];
+    const x0 = padL + (i - start) * bw;
+    if (tr === '-') {
+      if (D.events.some(e => e.kind !== 'start') || i > 0) { ctx.fillStyle = wait; ctx.fillRect(x0, padT, bw + 0.5, H - padT - padB); }
+      continue;
+    }
+    ctx.fillStyle = tr === 'u' ? C.upbg : C.downbg;
+    ctx.fillRect(x0, padT, bw + 0.5, H - padT - padB);
+    if (D.age[i] > meta.maxAge) {
+      ctx.save(); ctx.beginPath(); ctx.rect(x0, padT, bw + 0.5, H - padT - padB); ctx.clip();
+      ctx.strokeStyle = C.muted; ctx.globalAlpha = 0.35; ctx.lineWidth = 1;
+      for (let y = padT - bw; y < H; y += 6) { ctx.beginPath(); ctx.moveTo(x0, y); ctx.lineTo(x0 + bw + 0.5, y - bw); ctx.stroke(); }
+      ctx.restore();
+    }
+  }
+  // grid and price labels
+  ctx.font = '11px -apple-system, sans-serif'; ctx.textBaseline = 'middle'; ctx.textAlign = 'left';
+  const st = niceStep((hi - lo) / 6);
+  for (let v = Math.ceil(lo / st) * st; v <= hi; v += st) {
+    ctx.strokeStyle = C.line; ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.moveTo(padL, Y(v)); ctx.lineTo(W - padR, Y(v)); ctx.stroke();
+    ctx.fillStyle = C.muted; ctx.fillText(px(v), W - padR + 6, Y(v));
+  }
+  ctx.textBaseline = 'top'; ctx.textAlign = 'center';
+  const every = Math.max(1, Math.round(nb / 6));
+  for (let i = start; i < end; i += every) ctx.fillText(D.times[i].slice(5, 16).replace('.', '/'), X(i), H - padB + 8);
+
+  // selected candle highlight
+  if (sel !== null && sel >= start && sel < end) {
+    ctx.fillStyle = C.sel; ctx.globalAlpha = 0.18;
+    ctx.fillRect(X(sel) - bw / 2, padT, bw, H - padT - padB); ctx.globalAlpha = 1;
+  }
+  // break-of-structure lines
+  D.events.forEach(ev => {
+    if (ev.bar < start || ev.bar >= end) return;
+    ctx.textAlign = 'center';
+    if (ev.kind === 'bos' || ev.kind === 'pending') {
+      const x1 = Math.max(X(Math.max(ev.swing, start)), padL);
+      ctx.strokeStyle = C.bos; ctx.lineWidth = 1.5; ctx.setLineDash([5, 3]);
+      ctx.beginPath(); ctx.moveTo(x1, Y(ev.level)); ctx.lineTo(X(ev.bar), Y(ev.level)); ctx.stroke(); ctx.setLineDash([]);
+      ctx.fillStyle = C.bos; ctx.font = '600 11px -apple-system, sans-serif';
+      ctx.textBaseline = ev.trend === 'down' ? 'top' : 'bottom';
+      ctx.fillText((ev.trend === 'down' ? 'BOS ↓' : 'BOS ↑') + (ev.kind === 'pending' ? ' ?' : ''), X(ev.bar), Y(ev.level) + (ev.trend === 'down' ? 4 : -4));
+    } else if (ev.kind === 'confirm' || ev.kind === 'cancel') {
+      ctx.fillStyle = ev.kind === 'confirm' ? (ev.trend === 'up' ? C.up : C.down) : C.muted;
+      ctx.font = '600 11px -apple-system, sans-serif'; ctx.textBaseline = 'top';
+      ctx.fillText(ev.kind === 'confirm' ? (ev.trend === 'up' ? 'new uptrend' : 'new downtrend') : (ev.trend === 'up' ? 'up resumes' : 'down resumes'), X(ev.bar), padT - 16);
+    } else {
+      ctx.fillStyle = C.ink; ctx.font = '11px -apple-system, sans-serif'; ctx.textBaseline = 'top';
+      ctx.fillText('trend starts', X(ev.bar), padT - 16);
+    }
+  });
+  // candles
+  const body = Math.max(1, bw * 0.6);
+  for (let i = start; i < end; i++) {
+    const [o, h, l, c] = D.c[i], col = c >= o ? C.up : C.down;
+    ctx.strokeStyle = col; ctx.fillStyle = col; ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.moveTo(X(i), Y(h)); ctx.lineTo(X(i), Y(l)); ctx.stroke();
+    const y1 = Y(Math.max(o, c)), y2 = Y(Math.min(o, c));
+    ctx.fillRect(X(i) - body / 2, y1, body, Math.max(1, y2 - y1));
+  }
+  // swings with labels
+  ctx.font = '600 10px -apple-system, sans-serif'; ctx.textAlign = 'center';
+  D.swings.forEach(([i, v, lab]) => {
+    if (i < start || i >= end) return;
+    const isH = lab === 'H' || lab === 'HH' || lab === 'LH' || lab === 'EH';
+    const good = lab === 'HH' || lab === 'HL', bad = lab === 'LH' || lab === 'LL';  // EH/EL stay grey
+    ctx.fillStyle = good ? C.up : bad ? C.down : C.muted;
+    const y = isH ? Y(v) - 5 : Y(v) + 5;
+    ctx.beginPath();
+    if (isH) { ctx.moveTo(X(i) - 4, y - 6); ctx.lineTo(X(i) + 4, y - 6); ctx.lineTo(X(i), y); }
+    else { ctx.moveTo(X(i) - 4, y + 6); ctx.lineTo(X(i) + 4, y + 6); ctx.lineTo(X(i), y); }
+    ctx.fill();
+    ctx.textBaseline = isH ? 'bottom' : 'top';
+    ctx.fillText(lab, X(i), isH ? y - 7 : y + 7);
+  });
+
+  $('prev').disabled = start <= 0;
+  $('next').disabled = start + size >= D.c.length;
+  $('sub').textContent = `${tf} · ${D.times[start]} to ${D.times[end - 1]} (New York time) · candle ${start + 1}–${end} of ${D.c.length}`;
+  info();
+}
+
+function niceStep(x) {
+  const p = Math.pow(10, Math.floor(Math.log10(x))), f = x / p;
+  return (f < 1.5 ? 1 : f < 3 ? 2 : f < 7 ? 5 : 10) * p;
+}
+
+function info() {
+  if (sel === null) return;
+  const i = sel, [o, h, l, c] = D.c[i], tr = D.trend[i], age = D.age[i];
+  // last known swings at this candle (confirmed on or before it)
+  const known = D.swings.filter(s => s[3] <= i);
+  const isHigh = lab => lab === 'H' || lab === 'HH' || lab === 'LH' || lab === 'EH';
+  const lastH = known.filter(s => isHigh(s[2])).sort((a, b) => a[0] - b[0]).pop();
+  const lastL = known.filter(s => !isHigh(s[2])).sort((a, b) => a[0] - b[0]).pop();
+  const ev = D.events.filter(e => e.bar <= i).pop();
+  const name = tr === 'u' ? '<b class="up">Uptrend</b>' : tr === 'd' ? '<b class="down">Downtrend</b>'
+             : (ev && ev.kind === 'pending') ? 'Waiting for confirmation' : 'No trend yet';
+  let why = '';
+  if (ev && ev.kind === 'bos') {
+    why = `Since ${D.times[ev.bar]}, when a candle closed ${ev.trend === 'down' ? 'below the swing low' : 'above the swing high'} at ${px(ev.level)} (BOS ${ev.trend === 'down' ? '↓' : '↑'}).`;
+  } else if (ev && ev.kind === 'pending') {
+    why = `At ${D.times[ev.bar]} a candle closed ${ev.trend === 'down' ? 'below the swing low' : 'above the swing high'} at ${px(ev.level)}. The code is waiting to see if a new ${ev.trend === 'down' ? 'downtrend' : 'uptrend'} is confirmed. No trades meanwhile.`;
+  } else if (ev && ev.kind === 'confirm') {
+    why = `Confirmed as a new trend at ${D.times[ev.bar]}.`;
+  } else if (ev && ev.kind === 'cancel') {
+    why = `A break against it at ${D.times[D.events[D.events.indexOf(ev) - 1]?.bar ?? ev.bar]} was not confirmed, so the trend carried on from ${D.times[ev.bar]}.`;
+  } else if (ev) {
+    why = `Since ${D.times[ev.bar]}, when the first two swing highs and lows lined up.`;
+  } else if (tr !== '-') {
+    why = 'Set before this page of data starts.';
+  }
+  const m = margin * 10;
+  const flip = tr === 'u' ? (lastL ? `A break down needs a close below ${px(lastL[1] - m)} (last known swing low ${px(lastL[1])} minus ${margin} pips).` : '')
+             : tr === 'd' ? (lastH ? `A break up needs a close above ${px(lastH[1] + m)} (last known swing high ${px(lastH[1])} plus ${margin} pips).` : '') : '';
+  const stalled = age > meta.maxAge;
+  $('info').innerHTML = `
+    <h2>${D.times[i]} · ${name}${stalled ? ' <span class="muted">(stalled)</span>' : ''}</h2>
+    <p class="muted" style="margin:0 0 8px">O ${px(o)} H ${px(h)} L ${px(l)} C ${px(c)}</p>
+    <p style="margin:0 0 6px">${why}</p>
+    ${tr !== '-' ? `<p style="margin:0 0 6px">Last new ${tr === 'u' ? 'high' : 'low'}: ${age === 0 ? 'this candle' : age + ' candle' + (age > 1 ? 's' : '') + ' ago'}${stalled ? `, more than ${meta.maxAge}, so no trades here` : ''}.</p>` : ''}
+    <p style="margin:0">${flip}</p>`;
+}
+
+init().catch(e => { $('sub').textContent = 'Could not load the chart data.'; console.error(e); });
+</script>
+</body>
+</html>
