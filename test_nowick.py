@@ -100,5 +100,50 @@ class SummaryTests(unittest.TestCase):
         self.assertAlmostEqual(s['total_r'], 1.0)
         self.assertAlmostEqual(s['max_drawdown_r'], 2.0)
 
+def short_trade():
+    return Trade('short', 0, 10.0, 11.0, 9.0, 0)
+
+class FillTests(unittest.TestCase):
+    """A limit order fills partway through its candle: only what happens after the fill counts."""
+    def test_target_seen_on_the_entry_candle_is_not_counted_unless_the_close_proves_it(self):
+        bars = [Candle(None, 9.5, 10.1, 8.9, 9.8), Candle(None, 9.8, 11.2, 9.7, 11.0)]
+        t, = simulate([short_trade()], bars)
+        self.assertEqual((t.result_r, t.exit_index), (-1.0, 1))
+        t, = simulate([short_trade()], [Candle(None, 9.5, 10.1, 8.7, 8.8)])
+        self.assertEqual((t.result_r, t.exit_index), (1.0, 0))
+
+    def test_minute_data_settles_the_order_inside_the_entry_candle(self):
+        bars = [Candle(None, 9.5, 10.1, 8.9, 9.8), Candle(None, 9.8, 11.2, 9.7, 11.0)]
+        low_first = [Candle(None, 9.5, 9.5, 8.9, 9.0), Candle(None, 9.0, 10.1, 9.0, 9.8)]
+        fill_first = [Candle(None, 9.5, 10.1, 9.5, 10.0), Candle(None, 10.0, 10.0, 8.9, 9.8)]
+        t, = simulate([short_trade()], bars, minutes=lambda k: low_first)
+        self.assertEqual(t.result_r, -1.0)
+        t, = simulate([short_trade()], bars, minutes=lambda k: fill_first)
+        self.assertEqual((t.result_r, t.exit_index), (1.0, 0))
+
+    def test_time_exit_closes_at_the_last_allowed_candle(self):
+        flat = Candle(None, 10.0, 10.1, 9.6, 9.75)
+        t, = simulate([short_trade()], [flat] * 5, max_hold=3)
+        self.assertEqual((t.result_r, t.exit_index, t.exit_reason), (0.25, 3, 'time'))
+
+class AaronRuleTests(unittest.TestCase):
+    def test_stop_option_6_is_the_extreme_before_entry_with_a_minimum_size(self):
+        candles = short_setup(extra_flat=2)
+        t, = find_trades(candles, stop_option=6, lookback=3, min_stop=0.5)
+        self.assertEqual(t.stop, 7.0)             # high of the 3 candles before entry is 6.5: floor applies
+        t, = find_trades(candles, stop_option=6, lookback=6, min_stop=0.01)
+        self.assertAlmostEqual(t.stop, max(c.high for c in candles[t.entry_index - 6:t.entry_index]))
+
+    def test_offset_fills_short_of_the_open(self):
+        candles = short_setup(retrace_to=6.3)      # reaches 6.35, not the 6.5 open
+        self.assertEqual(find_trades(candles), [])
+        t, = find_trades(candles, offset=0.2)
+        self.assertAlmostEqual(t.entry, 6.3)
+
+    def test_price_must_move_away_before_the_retrace_counts(self):
+        candles = short_setup()                    # moves 1.52 below the open first
+        self.assertEqual(len(find_trades(candles, min_away=1.5)), 1)
+        self.assertEqual(find_trades(candles, min_away=1.6), [])
+
 if __name__ == '__main__':
     unittest.main()
